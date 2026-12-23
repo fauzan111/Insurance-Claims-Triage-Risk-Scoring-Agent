@@ -1,137 +1,125 @@
-# Insurance Claims Triage & Risk Scoring Agent
+# Insurance Claims Triage Agent
 
-A multi-step agent that triages an incoming insurance claim: it verifies policy
-details, scores fraud risk with a **trained classifier**, and drafts a settlement
-recommendation — with a **mandatory, non-bypassable human review gate** before any
-recommendation becomes an action, and a full, queryable audit trail of every
-step's reasoning. This is the project that proves **regulated** AI deployment, not
-just AI deployment.
+**Checks the policy, scores fraud risk and drafts a recommendation. No claim is paid until a named human approves it.**
 
-Built on [`agent-platform-foundation`](../agent-platform-foundation) — same
-multi-tenancy, audit-log, provider-agnostic-LLM, and observability spine.
+[![CI](https://github.com/fauzan111/Insurance-Claims-Triage-Risk-Scoring-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/fauzan111/Insurance-Claims-Triage-Risk-Scoring-Agent/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-## The non-bypassable human gate (the star)
+![A high-risk claim is scored, explained in the audit trail and rejected by a human. A low-risk claim then waits for approval](demo.gif)
 
-> **A claim can only become `SETTLED` through a recorded human `APPROVE`.**
->
-> There is exactly one function that settles a claim (`_execute_settlement` in
-> `app/review.py`); it is private to that module and refuses to run unless handed
-> a persisted `HumanReview` with `decision=APPROVE` for that same claim and
-> tenant. The triage pipeline (`app/pipeline.py`) can only move a claim to
-> `PENDING_REVIEW`; no graph node, route, or column default reaches `SETTLED` by
-> any other path. `tests/unit/test_human_gate.py` attacks this from every angle
-> (no review, a reject review, another claim's approval) and proves the claim
-> stays unsettled.
+*A €19,000 claim scores 0.98 for fraud risk. The audit trail shows what drove the score and who decided each step, and a reviewer rejects it. A €4,000 claim scores 0.16 and still waits for a human. Recorded in offline mode, with no API key.*
 
-## Hybrid execution across the pipeline
+| Check | Result |
+|---|---|
+| Ways to pay a claim without a human approval | **None**, covered by 6 dedicated tests |
+| Unit tests | **25 passing**, no external services needed |
+| API keys needed to try it | **None** |
 
-| Step | Who decides | Why |
-|---|---|---|
-| Policy verification | **Code** (rule engine) | Coverage/limits/dates are binary-correct facts |
-| Fraud risk | **Trained model** (scikit-learn) | Evidence-based, not LLM vibes |
-| Settlement amount | **Code** | Money is never LLM-computed |
-| Recommendation wording | **LLM** (optional) | Language only; offline template fallback |
-| Final action | **Human** | Mandatory oversight; nothing auto-executes |
+## Who decides what
 
-## Evidence-based fraud scoring
+The LLM only writes the explanation. It never sets the fraud score, the amount or the outcome.
 
-Fraud risk is a real `LogisticRegression` (`app/fraud/classifier.py`) trained on a
-synthetic-but-pattern-realistic claims dataset with features an actuary would
-recognise: claim-to-limit ratio, policy recency, prior-claims count, missing
-documentation, and incident-to-report lag. It's trained with a fixed seed so it's
-reproducible and testable (a blatantly risky claim scores above a clean one), and
-it exposes the **top factors** that drove each score for explainability. The LLM
-is never asked "is this fraud?".
+| Step | Decided by |
+|---|---|
+| Is the claim covered? | Code (policy rules) |
+| How risky is it? | Trained scikit-learn model |
+| How much would be paid? | Code |
+| How is the recommendation worded? | LLM, or a template when offline |
+| Is it paid? | **A human** |
 
-## Audit trail = EU AI Act explainability
+## Key features
 
-Every step writes an immutable `AuditLog` row (step, actor, `decided_by`,
-reasoning, structured data). `GET /claims/{id}/audit` reconstructs the full,
-ordered reasoning chain — policy check → fraud score → recommendation → human
-decision → settlement — attributing each step to `code` / `model` / `llm` /
-`human`. This is the demo surface for "explain how this decision was reached".
+- **A human gate in the code.** One private function settles claims, and it refuses to run without a recorded approval for that exact claim.
+- **Explained fraud scores.** Each score comes with up to three factors that pushed it up, such as missing documents or several prior claims.
+- **Full audit trail.** Every step is logged with its reasoning and marked as decided by code, model, LLM or human.
+- **Tenant isolation.** Each insurer sees only its own policies and claims.
 
-## Architecture
+## How it works
 
+```mermaid
+flowchart LR
+    C[Claim] --> P[Policy check<br/>code]
+    P --> F[Fraud score<br/>trained model]
+    F --> R[Recommendation<br/>code + LLM wording]
+    R --> H{Human review}
+    H -->|approve| S[Settled]
+    H -->|reject| X[Rejected]
+    P & F & R & H -.-> A[(Audit log)]
 ```
-Claim submitted
-   → Policy verification   [code rule engine]           → audit
-   → Fraud scoring         [trained classifier]          → audit
-   → Settlement recommendation  [code amount + LLM/text] → audit
-   → PENDING_REVIEW  ── MANDATORY human gate ──┐
-        approve → settlement executed [code]    │  no auto-action anywhere
-        reject  → recommendation overruled      │
-   → every step immutably logged with its reasoning
-```
-
-## Compliance note — EU AI Act mapping
-
-*(Engineering perspective, not legal advice — the point is that the system was
-designed with the regime in mind.)*
-
-- **Likely risk classification.** An AI system used by an insurer to assess risk
-  and inform claim/settlement decisions about natural persons falls in the
-  **high-risk** family under the EU AI Act (Annex III includes risk assessment
-  and pricing in insurance; claims triage that influences payout decisions is
-  adjacent and best treated as high-risk).
-- **What high-risk obligations this build addresses, and how:**
-  - *Human oversight (Art. 14)* — the non-bypassable review gate; no settlement
-    without a recorded human `APPROVE`, with reviewer identity retained.
-  - *Record-keeping / logging (Art. 12)* — immutable, per-step `AuditLog`; the
-    full reasoning chain is reconstructable per claim.
-  - *Transparency & explainability (Art. 13)* — fraud "top factors" and the audit
-    viewer explain each decision in human terms.
-  - *Accuracy & robustness (Art. 15)* — deterministic rules for coverage/money; a
-    trained, reproducible model for risk; automated tests pinning both.
-  - *Data governance* — multi-tenant isolation; prompts/PII minimised in logs.
-- **Not claimed:** this is not a conformity assessment or a CE marking. It is a
-  demonstration that the required controls were designed and built.
-
-## Runs fully offline (no API key)
-
-The fraud model is trained in-process (fixed seed, ~1s). No LLM key → the
-recommendation reasoning uses a deterministic template. So the whole pipeline
-runs from one container with zero secrets.
-
-## Quickstart
-
-```bash
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements-dev.txt
-pytest tests/unit -q            # 23 tests, no external services
-
-make run                        # http://localhost:8000  (offline)
-make demo                       # policy + low/high-risk claims + approve + audit trail
-
-docker compose up --build       # full stack with Postgres + Redis
-```
-
-Open **http://localhost:8000/**: create the demo policy, submit a low- or
-high-risk claim (watch the fraud band + recommendation), then **approve or reject**
-from the review queue, and click **Audit** to see the full reasoning chain.
-
-### API
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/tenants/signup` | Create a tenant; returns a token |
-| POST | `/policies` | Create a policy |
-| POST | `/claims` | Submit a claim (auto-triaged to `pending_review`) |
-| GET  | `/reviews/queue` | Claims awaiting a mandatory human decision |
-| POST | `/claims/{id}/review` | The ONLY settle/reject path (needs a reviewer) |
-| GET  | `/claims/{id}/audit` | Reconstruct the full reasoning chain |
-| GET  | `/health` | Liveness |
-
-## Deploy live (Render, one blueprint)
-
-The repo ships a [`render.yaml`](./render.yaml): **New → Blueprint → connect this
-repo → Apply**. Add `ANTHROPIC_API_KEY` for LLM-drafted rationales in the
-Environment tab (the fraud model runs regardless).
-
-> Free-tier notes: the web service sleeps after ~15 min idle (~30s cold start);
-> free Postgres expires after 90 days.
 
 ## Tech stack
 
-Python 3.12 · FastAPI · LangGraph · scikit-learn · SQLAlchemy · Celery/Redis ·
-structlog · Docker Compose · GitHub Actions · pytest.
+**Agent:** LangGraph, Anthropic or OpenAI · **ML:** scikit-learn, NumPy · **API:** FastAPI, Pydantic · **Data:** PostgreSQL or SQLite, SQLAlchemy · **Ops:** Docker Compose, GitHub Actions, structlog
+
+## Setup
+
+You need Python 3.12.
+
+```bash
+git clone https://github.com/fauzan111/Insurance-Claims-Triage-Risk-Scoring-Agent.git
+cd Insurance-Claims-Triage-Risk-Scoring-Agent
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+make run
+```
+
+Open http://localhost:8000, click **Start**, create the demo policy, pick **High-risk claim** and submit it. The API docs are at `/docs`.
+
+**With Postgres** (also the easiest route on Windows):
+
+```bash
+docker compose up --build
+```
+
+**LLM-written explanations:** set `ANTHROPIC_API_KEY`. All settings are in [`.env.example`](.env.example).
+
+**Check the results yourself:**
+
+```bash
+make test   # 25 unit tests
+make demo   # two claims, one approval and the audit trail, with the server running
+```
+
+<details>
+<summary><b>API reference</b></summary>
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/tenants/signup` | Create a tenant and get a development token |
+| POST | `/policies` | Create a policy |
+| POST | `/claims` | Submit a claim; it is triaged and queued for review |
+| GET | `/reviews/queue` | Claims waiting for a human decision |
+| POST | `/claims/{id}/review` | Approve or reject; the only way to settle a claim |
+| GET | `/claims/{id}/audit` | The full reasoning chain for a claim |
+| GET | `/health` | Health check |
+
+</details>
+
+## Designed with the EU AI Act in mind
+
+The Act's high-risk list names risk assessment and pricing for life and health insurance. Motor claims like the ones in this demo may fall outside it, but I built to that standard anyway:
+
+- **Human oversight (Art. 14):** the approval gate, with the reviewer's name kept
+- **Record-keeping (Art. 12):** a log entry for every step
+- **Transparency (Art. 13):** the factors behind each fraud score
+
+This is an engineering exercise, not legal advice or a conformity assessment.
+
+## Limits
+
+- The fraud model is a logistic regression trained on **synthetic** claims. It shows the design works, not how accurate it would be on real fraud.
+- The app only adds to the audit log, but the database doesn't yet block edits to it.
+- Signup is open and returns a development token. It needs real authentication before production.
+
+## Roadmap
+
+- [x] Policy rules, fraud model, human gate, audit trail, web console
+- [ ] Evaluate the fraud model on a public claims dataset
+- [ ] Make the audit log tamper-evident at database level
+- [ ] Show settled and rejected claims in the console
+- [ ] Add real reviewer accounts and roles
+
+## License
+
+[MIT](LICENSE)
